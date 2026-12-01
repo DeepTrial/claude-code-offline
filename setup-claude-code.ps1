@@ -460,9 +460,40 @@ function Invoke-Uninstall {
     # Backup configuration first
     if ((Test-Path $script:UserClaudeDir) -or (Test-Path $script:ClaudeJson)) {
         $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+
+function Copy-TreeFast {
+    # robocopy /MT is multithreaded -- Copy-Item -Recurse is single-threaded
+    # and silent for minutes on a real .claude (tens of thousands of session
+    # files). Write-Progress polls destination size for a live % bar.
+    param([string]$Src, [string]$Dst)
+    $srcSum = (Get-ChildItem $Src -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Measure-Object Length -Sum).Sum
+    $totalMB = if ($srcSum) { [math]::Round($srcSum / 1MB) } else { 0 }
+    Write-Host "Backing up $Src ($totalMB MB)..."
+    New-Item -ItemType Directory -Force -Path $Dst | Out-Null
+    $job = Start-Job { param($s, $d)
+        robocopy $s $d /E /MT:16 /NFL /NDL /NJH /NJS | Out-Null
+        exit $LASTEXITCODE
+    } -ArgumentList $Src, $Dst
+    while ($job.State -eq 'Running') {
+        $dstSum = (Get-ChildItem $Dst -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Measure-Object Length -Sum).Sum
+        # Destination starts empty; Measure-Object reports $null there, which
+        # would crash the percentage math on the very first poll.
+        $copied = if ($dstSum) { [math]::Round($dstSum / 1MB) } else { 0 }
+        $pct = if ($totalMB -gt 0) { [math]::Min(100, [int]($copied * 100 / $totalMB)) } else { 0 }
+        Write-Progress -Activity "Backing up .claude" -Status "$copied / $totalMB MB" -PercentComplete $pct
+        Start-Sleep -Milliseconds 500
+    }
+    $rc = (Receive-Job $job)
+    Write-Progress -Activity "Backing up .claude" -Completed
+    # robocopy exit codes 0-7 = success (copies/skips/extras), >= 8 = failure.
+    if ($rc -ge 8) { throw "robocopy failed with exit code $rc" }
+}
+
         $backupDir = Join-Path $env:USERPROFILE ".claude-backup-$stamp"
         New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-        if (Test-Path $script:UserClaudeDir) { Copy-Item $script:UserClaudeDir (Join-Path $backupDir '.claude') -Recurse -Force }
+        if (Test-Path $script:UserClaudeDir) { Copy-TreeFast -Src $script:UserClaudeDir -Dst (Join-Path $backupDir '.claude') }
         if (Test-Path $script:ClaudeJson)    { Copy-Item $script:ClaudeJson (Join-Path $backupDir '.claude.json') -Force }
         Write-Ok "Configuration backed up to: $backupDir"
     }
