@@ -124,6 +124,18 @@ GITHUB_MIRRORS=(
     "https://ghps.cc/https://api.github.com"
 )
 
+# GNU sed accepts `sed -i SCRIPT FILE`; BSD sed (macOS) REQUIRES a backup
+# suffix: `sed -i '' SCRIPT FILE`. This script used bare GNU form, which BSD
+# sed reads as "suffix=SCRIPT, script=FILE" and dies with
+# `invalid command code m` (the first letter of the file path).
+sedi() {
+    if sed --version >/dev/null 2>&1; then
+        sed -i "$@"
+    else
+        sed -i '' "$@"
+    fi
+}
+
 # ---------------------------------------------------------------------------
 # Uninstall Functions
 # ---------------------------------------------------------------------------
@@ -362,27 +374,27 @@ backup_tree() {
         # Remove claude wrapper alias
         if grep -q "claude-wrapper" "$BASHRC" 2>/dev/null; then
             log_info "Removing claude wrapper alias from .bashrc..."
-            sed -i '/# Claude Code wrapper/d' "$BASHRC"
-            sed -i "/alias claude='bash/d" "$BASHRC" 2>/dev/null || true
+            sedi '/# Claude Code wrapper/d' "$BASHRC"
+            sedi "/alias claude='bash/d" "$BASHRC" 2>/dev/null || true
             log_ok "Removed wrapper alias"
         fi
         
         if grep -q "$SETUP_START" "$BASHRC" 2>/dev/null; then
             log_info "Removing PATH/TMPDIR configuration from .bashrc..."
-            sed -i "/$SETUP_START/,/$SETUP_END/d" "$BASHRC"
+            sedi "/$SETUP_START/,/$SETUP_END/d" "$BASHRC"
             log_ok "Removed PATH/TMPDIR configuration"
         fi
         
         if grep -q "$NODE_START" "$BASHRC" 2>/dev/null; then
             log_info "Removing Node.js configuration from .bashrc..."
-            sed -i "/$NODE_START/,/$NODE_END/d" "$BASHRC"
+            sedi "/$NODE_START/,/$NODE_END/d" "$BASHRC"
             log_ok "Removed Node.js configuration"
         fi
         
         # Remove NVM configuration (if added by this script)
         if grep -q "NVM CONFIGURATION" "$BASHRC" 2>/dev/null; then
             if confirm "Remove NVM configuration from .bashrc? (Select 'n' if you use nvm for other projects)" n; then
-                sed -i '/# >>> NVM CONFIGURATION >>>/,/# <<< NVM CONFIGURATION <<</d' "$BASHRC"
+                sedi '/# >>> NVM CONFIGURATION >>>/,/# <<< NVM CONFIGURATION <<</d' "$BASHRC"
                 log_ok "Removed NVM configuration"
             fi
         fi
@@ -390,7 +402,7 @@ backup_tree() {
         # Remove Node.js PATH (if installed to ~/.local/node)
         if grep -q "/.local/node/bin" "$BASHRC" 2>/dev/null; then
             if confirm "Remove Node.js PATH from .bashrc? (Select 'n' if you use this Node.js for other projects)" n; then
-                sed -i '/\/\.local\/node\/bin/d' "$BASHRC"
+                sedi '/\/\.local\/node\/bin/d' "$BASHRC"
                 log_ok "Removed Node.js PATH"
             fi
         fi
@@ -672,12 +684,28 @@ file_size() {
     stat -c%s "$1" 2>/dev/null || stat -f%z "$1" 2>/dev/null || echo 0
 }
 
+# Run a command with a timeout, WITHOUT coreutils `timeout` (absent on stock
+# macOS). Uses perl when available, else a background+kill fallback.
+run_with_timeout() {
+    local seconds="$1"; shift
+    if command_exists timeout; then
+        timeout "$seconds" "$@"
+    elif command_exists perl; then
+        perl -e 'alarm shift; exec @ARGV' "$seconds" "$@" 2>/dev/null
+    else
+        "$@" & local pid=$!
+        ( sleep "$seconds"; kill -9 "$pid" 2>/dev/null ) & local killer=$!
+        wait "$pid" 2>/dev/null; local rc=$?
+        kill "$killer" 2>/dev/null; return "$rc"
+    fi
+}
+
 # Test whether a native binary actually runs (--version within 30s)
 native_binary_runs() {
     local bin="$1"
     [ -f "$bin" ] || return 1
     chmod +x "$bin" 2>/dev/null || true
-    timeout 30 "$bin" --version >/dev/null 2>&1
+    run_with_timeout 30 "$bin" --version >/dev/null 2>&1
 }
 
 # Detect how this package can run:
@@ -716,9 +744,16 @@ rebuild_claude_launcher() {
 
     mkdir -p "$bin_dir"
 
-    if [ "$size" -gt 100000 ]; then
+    # Size alone is not enough: a linux-x64 claude.exe is >100KB and still
+    # cannot execute on macOS -- the issue that left macOS users with a
+    # launcher that dies with "cannot execute binary file" (issue #7). The
+    # binary must prove it runs on THIS platform before we exec it.
+    if [ "$size" -gt 100000 ] && native_binary_runs "$main_bin"; then
         target_rel="../@anthropic-ai/claude-code/bin/claude.exe"
-    else
+    elif [ "$size" -gt 100000 ]; then
+        log_warn "bin/claude.exe is not runnable on this platform ($(uname -s)/$(uname -m)) -- looking for alternatives"
+    fi
+    if [ -z "$target_rel" ]; then
         # bin/claude.exe is missing or a stub (<100KB): exec the platform
         # package binary instead (chosen by uname -s/-m)
         local plat_bin plat_name
@@ -747,6 +782,10 @@ LAUNCHER
     fi
 
     # Fallback: Node.js wrapper (requires Node.js at runtime)
+    if [ "$(uname -s)" = "Darwin" ] && [ ! -f "$pkg_dir/node_modules/@anthropic-ai/claude-code-darwin-arm64/claude" ] && [ ! -f "$pkg_dir/node_modules/@anthropic-ai/claude-code-darwin-x64/claude" ]; then
+        log_warn "This package contains no macOS native binary (releases currently ship linux/windows only)."
+        log_warn "Falling back to the Node.js wrapper; claude will run through Node.js on this Mac."
+    fi
     if [ -f "$pkg_dir/node_modules/@anthropic-ai/claude-code/cli-wrapper.cjs" ]; then
         cat > "$launcher" << 'WRAPPER'
 #!/usr/bin/env node
@@ -1884,8 +1923,8 @@ if [ "$CONFIG_ONLY" = false ] && [ "$SKILLS_ONLY" = false ]; then
 
                 # 清理旧的配置块（保留配置目录，会被覆盖）
                 if [ -f "$BASHRC" ]; then
-                    sed -i "/$SETUP_START/,/$SETUP_END/d" "$BASHRC" 2>/dev/null || true
-                    sed -i "/$NODE_START/,/$NODE_END/d" "$BASHRC" 2>/dev/null || true
+                    sedi "/$SETUP_START/,/$SETUP_END/d" "$BASHRC" 2>/dev/null || true
+                    sedi "/$NODE_START/,/$NODE_END/d" "$BASHRC" 2>/dev/null || true
                 fi
                 ;;
             2)
@@ -2122,7 +2161,7 @@ fi
 if [ -f "$BASHRC" ]; then
     if grep -q "$NODE_START" "$BASHRC" 2>/dev/null; then
         log_info "Removing old module system configuration..."
-        sed -i "/$NODE_START/,/$NODE_END/d" "$BASHRC"
+        sedi "/$NODE_START/,/$NODE_END/d" "$BASHRC"
     fi
 fi
 
@@ -2177,7 +2216,7 @@ touch "$BASHRC"
 # Remove old configuration blocks (if exist)
 if grep -q "$SETUP_START" "$BASHRC" 2>/dev/null; then
     log_info "Updating existing PATH/TMPDIR configuration..."
-    sed -i "/$SETUP_START/,/$SETUP_END/d" "$BASHRC"
+    sedi "/$SETUP_START/,/$SETUP_END/d" "$BASHRC"
 fi
 
 # Add new configuration block
